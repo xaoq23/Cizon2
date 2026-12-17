@@ -346,6 +346,7 @@ edition = "c++23"           # optional; defaults to -std=c++23
 sources = ["src/main.cpp"]  # optional; file or directory; defaults to scanning src/
 defines = ["FEATURE_X"]     # optional; implicit single-bin only
 compile_commands = true     # optional; generates the compilation database and VS Code config
+vscode = true               # optional; generates .vscode/tasks.json + launch.json on debug builds
 
 [compiler]
 cpp = "clang++"             # optional; defaults to probing g++ → clang++
@@ -366,6 +367,7 @@ fmt = { git = "https://github.com/fmtlib/fmt", tag = "11.0.2" }
 | `sources` | No | Scan `src/` | Sources of the only bin; only valid without `[[target]]` |
 | `defines` | No | Empty | Compile macros for the implicit single-bin project; rejected with `[[target]]` |
 | `compile_commands` | No | `false` | Generates `compile_commands.json` and the VS Code config |
+| `vscode` | No | `false` | Generates `.vscode/tasks.json` and `.vscode/launch.json` on debug builds (existing files never overwritten) |
 
 - `name` becomes a file name: no path separators or Windows-reserved characters, not `.` / `..`, no leading dot, and no device names such as `con` / `nul` or internal directories such as `obj` / `lib` / `deps-obj`.
 - `version` must be non-empty and free of control characters. When present, it becomes the string macro `CIZON_PROJECT_VERSION` for that project's own targets; when absent, the macro is not defined (`#ifdef` can detect this). Changing it rebuilds only that project's targets.

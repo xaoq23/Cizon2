@@ -342,6 +342,7 @@ edition = "c++23"           # 可选；缺省 -std=c++23
 sources = ["src/main.cpp"]  # 可选；文件或目录；缺省扫描 src/
 defines = ["FEATURE_X"]     # 可选；仅隐式单 bin 模式
 compile_commands = true     # 可选；生成编译数据库与 VS Code 配置
+vscode = true               # 可选；debug 构建时生成 .vscode/tasks.json 与 launch.json
 
 [compiler]
 cpp = "clang++"             # 可选；缺省按 g++ → clang++ 探测
@@ -362,6 +363,7 @@ fmt = { git = "https://github.com/fmtlib/fmt", tag = "11.0.2" }
 | `sources` | 否 | 扫描 `src/` | 唯一 bin 的源码；仅在无 `[[target]]` 时可用 |
 | `defines` | 否 | 空 | 隐式单 bin 的编译宏；与 `[[target]]` 同时使用会报错 |
 | `compile_commands` | 否 | `false` | 生成 `compile_commands.json` 与 VS Code 配置 |
+| `vscode` | 否 | `false` | debug 构建时生成 `.vscode/tasks.json` 与 `.vscode/launch.json`（已有文件绝不覆盖） |
 
 - `name` 会成为文件名：不能包含路径分隔符或 Windows 保留字符，不能是 `.` / `..`、不能以 `.` 开头，也不能使用 `con`、`nul` 等设备名或 `obj` / `lib` / `deps-obj` 这些内部目录名。
 - `version` 不能为空，也不能包含控制字符。声明后成为该项目自身 target 的字符串宏 `CIZON_PROJECT_VERSION`；未声明则该宏不存在（可用 `#ifdef` 判断）。改动只触发该项目 target 重编。
