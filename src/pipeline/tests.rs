@@ -1488,6 +1488,65 @@
     }
 
     #[test]
+    fn builtin_macros_precede_user_flags() {
+        let dir = temp_dir("builtin-before-user-flags");
+        let preamble = dir.join("preamble.hpp");
+        write_sub(
+            &dir,
+            "preamble.hpp",
+            "#ifndef CIZON_PROJECT_NAME\n#error CIZON_PROJECT_NAME missing before -include\n#endif\n\
+             #ifndef CIZON_PROJECT_VERSION\n#error CIZON_PROJECT_VERSION missing before -include\n#endif\n",
+        );
+        write_sub(&dir, "lib/u.cpp", "int u(){ return 0; }\n");
+        write_sub(&dir, "src/main.cpp", "int u();\nint main(){ return u(); }\n");
+        write_sub(&dir, "tests/t.cpp", "int main(){ return 0; }\n");
+        let preamble_toml = preamble.display().to_string().replace('\\', "/");
+        write_sub(
+            &dir,
+            "cizon.toml",
+            &format!(
+                "[project]\nname = \"t\"\nversion = \"1.2.3\"\n\n\
+                 [compiler]\nflags = [\"-DFROM_USER=1\", \"-include\", \"{preamble_toml}\"]\n\n\
+                 [[target]]\nname = \"core\"\nkind = \"static_lib\"\nsources = [\"lib\"]\n\n\
+                 [[target]]\nname = \"app\"\nkind = \"bin\"\nsources = [\"src\"]\nlinks = [\"core\"]\n\n\
+                 [[target]]\nname = \"t_test\"\nkind = \"test\"\nsources = [\"tests\"]\n"
+            ),
+        );
+        let cfg = crate::config::load_resolved(&dir).unwrap();
+        let cxx = Cxx { name: "g++".into(), version: "test".into() };
+        let p = plan(&dir, &cfg, cxx, false).unwrap();
+        for (label, flags) in [
+            ("lib", &p.libs[0].compile_flags),
+            ("bin", &p.bins[0].compile_flags),
+            ("test", &p.tests[0].compile_flags),
+        ] {
+            let name_pos = flags
+                .iter()
+                .position(|f| f == "-DCIZON_PROJECT_NAME=\"t\"")
+                .expect("CIZON_PROJECT_NAME present");
+            let ver_pos = flags
+                .iter()
+                .position(|f| f == "-DCIZON_PROJECT_VERSION=\"1.2.3\"")
+                .expect("CIZON_PROJECT_VERSION present");
+            let user_pos = flags
+                .iter()
+                .position(|f| f == "-DFROM_USER=1")
+                .expect("user flag present");
+            assert!(
+                name_pos < user_pos && ver_pos < user_pos,
+                "{label} built-in macros must precede user flags: {flags:?}"
+            );
+        }
+        if have_compiler() {
+            let cxx = crate::compiler::pick(None).unwrap();
+            let p = plan(&dir, &cfg, cxx, false).unwrap();
+            let exe = build_bins(&dir, &cfg, &p).unwrap().execs[0].1.clone();
+            assert_eq!(run_code(&exe), 0);
+        }
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
     fn builtin_version_macro_absent_without_project_version() {
         if !have_compiler() {
             return;

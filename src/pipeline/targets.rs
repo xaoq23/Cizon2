@@ -229,19 +229,19 @@ pub fn plan_with_defines(
     if release {
         base.push("-DNDEBUG".into());
     }
-    let mut flags = base.clone();
+    let mut project_suffix: Vec<String> = Vec::new();
     // Convenience warning switches expand to fixed flag bundles; user flags come after so they
     // can still override (e.g. -Wno-... or -UNDEBUG). These apply to project sources only, never deps.
     if cfg.strict() {
-        flags.extend(["-Wall", "-Wextra", "-Wpedantic"].map(String::from));
+        project_suffix.extend(["-Wall", "-Wextra", "-Wpedantic"].map(String::from));
     }
     if cfg.werror() {
-        flags.push("-Werror".into());
+        project_suffix.push("-Werror".into());
     }
-    flags.extend(cfg.flags().iter().cloned());
+    project_suffix.extend(cfg.flags().iter().cloned());
     // Public header directory: modern-layout include/ is added with -I automatically; when the
     // directory is missing the compiler safely ignores it
-    flags.push(format!("-I{}", dir.join("include").display()));
+    project_suffix.push(format!("-I{}", dir.join("include").display()));
     // Dependency header paths enter flags unconditionally: when the directory is missing the
     // compiler safely ignores it, so planning needs no network operation
     let mut dep_includes: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -250,12 +250,14 @@ pub fn plan_with_defines(
             let inc = dir.join("deps").join(name);
             let include = format!("-I{}", inc.join("include").display());
             let root = format!("-I{}", inc.display());
-            flags.push(include.clone());
-            flags.push(root.clone());
+            project_suffix.push(include.clone());
+            project_suffix.push(root.clone());
             dep_includes.insert(name.clone(), vec![include, root]);
         }
     }
-    let dep_base = base;
+    let mut flags = base.clone();
+    flags.extend(project_suffix.iter().cloned());
+    let dep_base = base.clone();
 
     let mut automatic_includes: Vec<(String, PathBuf)> = Vec::new();
     let project_include = dir.join("include");
@@ -276,7 +278,8 @@ pub fn plan_with_defines(
     }
 
     let link_flags: Vec<String> = cfg.link_flags().to_vec();
-    let test_flags = without_ndebug(&flags);
+    let test_base = without_ndebug(&base);
+    let test_suffix = without_ndebug(&project_suffix);
     finalize_target_graph(
         dir,
         &mut bins,
@@ -285,21 +288,11 @@ pub fn plan_with_defines(
         &mut shared,
         &automatic_includes,
         cli_defines,
-        &flags,
-        &test_flags,
+        &base,
+        &project_suffix,
+        &test_base,
+        &test_suffix,
     )?;
-
-    // Identity macros are appended after propagation: they are target-local and must
-    // never appear in `defines`, which is what the link-closure collectors read.
-    for target in bins.iter_mut().chain(tests.iter_mut()) {
-        append_builtins(&mut target.compile_flags, &target.builtin_defines);
-    }
-    for lib in &mut libs {
-        append_builtins(&mut lib.compile_flags, &lib.builtin_defines);
-    }
-    for sh in &mut shared {
-        append_builtins(&mut sh.compile_flags, &sh.builtin_defines);
-    }
 
     for (src, names) in overlapping_exec_sources(&bins, &tests) {
         eprintln!(
@@ -332,8 +325,10 @@ fn finalize_target_graph(
     shared: &mut [SharedTarget],
     automatic_includes: &[(String, PathBuf)],
     cli_defines: &[String],
-    flags: &[String],
-    test_flags: &[String],
+    base_flags: &[String],
+    project_suffix: &[String],
+    test_base: &[String],
+    test_suffix: &[String],
 ) -> Result<(), String> {
     let lib_index: HashMap<String, usize> = libs
         .iter()
@@ -362,15 +357,29 @@ fn finalize_target_graph(
         let includes = lib_includes(&libs[i], libs, &lib_index);
         let defines = lib_defines(&libs[i], libs, &lib_index)?;
         let prefix = libs[i].prefix.clone();
-        libs[i].compile_flags =
-            flags_with_requirements(flags, &defines, cli_defines, &includes, &prefix);
+        libs[i].compile_flags = flags_with_requirements(
+            base_flags,
+            &libs[i].builtin_defines,
+            project_suffix,
+            &defines,
+            cli_defines,
+            &includes,
+            &prefix,
+        );
     }
     for i in 0..shared.len() {
         let includes = shared_includes(&shared[i], libs, &lib_index);
         let defines = shared_defines(&shared[i], libs, &lib_index)?;
         let prefix = shared[i].prefix.clone();
-        shared[i].compile_flags =
-            flags_with_requirements(flags, &defines, cli_defines, &includes, &prefix);
+        shared[i].compile_flags = flags_with_requirements(
+            base_flags,
+            &shared[i].builtin_defines,
+            project_suffix,
+            &defines,
+            cli_defines,
+            &includes,
+            &prefix,
+        );
         let ordered = ordered_static_roots(&shared[i].direct_links, libs, &lib_index)?;
         shared[i].links = ordered;
     }
@@ -385,8 +394,15 @@ fn finalize_target_graph(
         );
         let defines = exec_defines(bin, libs, shared, &lib_index, &shared_index)?;
         let prefix = bin.prefix.clone();
-        bin.compile_flags =
-            flags_with_requirements(flags, &defines, cli_defines, &includes, &prefix);
+        bin.compile_flags = flags_with_requirements(
+            base_flags,
+            &bin.builtin_defines,
+            project_suffix,
+            &defines,
+            cli_defines,
+            &includes,
+            &prefix,
+        );
         let ordered = ordered_exec_links(&bin.direct_links, libs, &lib_index)?;
         bin.links = ordered;
     }
@@ -401,8 +417,15 @@ fn finalize_target_graph(
         );
         let defines = exec_defines(test, libs, shared, &lib_index, &shared_index)?;
         let prefix = test.prefix.clone();
-        let flags =
-            flags_with_requirements(test_flags, &defines, cli_defines, &includes, &prefix);
+        let flags = flags_with_requirements(
+            test_base,
+            &test.builtin_defines,
+            test_suffix,
+            &defines,
+            cli_defines,
+            &includes,
+            &prefix,
+        );
         test.compile_flags = without_ndebug(&flags);
         let ordered = ordered_exec_links(&test.direct_links, libs, &lib_index)?;
         test.links = ordered;
@@ -410,23 +433,23 @@ fn finalize_target_graph(
     Ok(())
 }
 
-/// Append a target's own identity macros to its effective compile flags. This is
-/// deliberately separate from `flags_with_requirements`, whose defines feed the
-/// PUBLIC propagation collectors.
-fn append_builtins(flags: &mut Vec<String>, defines: &[String]) {
-    for define in defines {
-        flags.push(format!("-D{define}"));
-    }
-}
-
+/// Assemble a target's effective compile flags. Built-in identity macros are injected after
+/// the edition/optimization base and before user flags, and are never passed through the
+/// `defines` propagation collectors.
 fn flags_with_requirements(
     base: &[String],
+    builtin_defines: &[String],
+    project_suffix: &[String],
     defines: &[String],
     cli_defines: &[String],
     includes: &[PathBuf],
     prefix: &Option<PathBuf>,
 ) -> Vec<String> {
     let mut flags = base.to_vec();
+    for define in builtin_defines {
+        flags.push(format!("-D{define}"));
+    }
+    flags.extend(project_suffix.iter().cloned());
     for define in defines.iter().chain(cli_defines) {
         let (name, _) = define_parts(define);
         flags.push(format!("-U{name}"));
