@@ -2950,6 +2950,201 @@ sources = ["src"]
     }
 
     #[test]
+    fn private_link_hides_transitive_interface_from_static_and_shared_consumers() {
+        let dir = temp_dir("private-transitive");
+        for sub in [
+            "detail/include",
+            "detail/src",
+            "core/include",
+            "core/src",
+            "wrapper/include",
+            "wrapper/src",
+            "top/include",
+            "top/src",
+            "sh/include",
+            "sh/src",
+            "app/src",
+        ] {
+            fs::create_dir_all(dir.join(sub)).unwrap();
+        }
+        // `detail` and upstream consumers share relative header names and conflicting macro
+        // values: this must stay legal because `core -> detail` is private.
+        fs::write(dir.join("detail/include/top_internal.hpp"), "int detail_val();\n").unwrap();
+        fs::write(dir.join("detail/include/sh_internal.hpp"), "// detail private\n").unwrap();
+        fs::write(dir.join("top/include/top_internal.hpp"), "int top_val();\n").unwrap();
+        fs::write(dir.join("sh/include/sh_internal.hpp"), "extern \"C\" int sh_val();\n").unwrap();
+        fs::write(dir.join("core/include/core.hpp"), "int core_val();\n").unwrap();
+        fs::write(dir.join("wrapper/include/wrapper.hpp"), "int wrapper_val();\n").unwrap();
+
+        fs::write(
+            dir.join("detail/src/d.cpp"),
+            "#include \"top_internal.hpp\"\nint detail_val(){ return DETAIL_VAL; }\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("core/src/c.cpp"),
+            "#include \"core.hpp\"\n#include \"top_internal.hpp\"\nint core_val(){ return detail_val() + DETAIL_VAL + CORE_VAL; }\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("wrapper/src/w.cpp"),
+            "#include \"wrapper.hpp\"\n#include \"core.hpp\"\nint wrapper_val(){ return core_val() + CORE_VAL + WRAPPER_VAL; }\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("top/src/t.cpp"),
+            "#include \"top_internal.hpp\"\n#include \"wrapper.hpp\"\nint top_val(){ return wrapper_val() + DETAIL_VAL; }\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("sh/src/s.cpp"),
+            "#if defined(_WIN32)\n#define CZ_EXPORT __declspec(dllexport)\n#else\n#define CZ_EXPORT\n#endif\n\
+             #include \"sh_internal.hpp\"\n#include \"wrapper.hpp\"\n\
+             extern \"C\" CZ_EXPORT int sh_val(){ return wrapper_val() + DETAIL_VAL; }\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("app/src/main.cpp"),
+            "#include \"wrapper.hpp\"\n#include \"top_internal.hpp\"\n#include \"sh_internal.hpp\"\n\
+             int main(){ return (top_val() == 123 && sh_val() == 123) ? 0 : 1; }\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("cizon.toml"),
+            "[project]\nname = \"t\"\n\n\
+             [[target]]\nname = \"detail\"\nkind = \"static_lib\"\nsources = [\"detail/src\"]\ninclude = \"detail/include\"\ndefines = [\"DETAIL_VAL=1\"]\n\n\
+             [[target]]\nname = \"core\"\nkind = \"static_lib\"\nsources = [\"core/src\"]\ninclude = \"core/include\"\ndefines = [\"CORE_VAL=10\"]\nlinks = [\"detail\"]\n\n\
+             [[target]]\nname = \"wrapper\"\nkind = \"static_lib\"\nsources = [\"wrapper/src\"]\ninclude = \"wrapper/include\"\ndefines = [\"WRAPPER_VAL=1\"]\nlinks = [{ name = \"core\", visible = \"public\" }]\n\n\
+             [[target]]\nname = \"top\"\nkind = \"static_lib\"\nsources = [\"top/src\"]\ninclude = \"top/include\"\ndefines = [\"DETAIL_VAL=100\"]\nlinks = [\"wrapper\"]\n\n\
+             [[target]]\nname = \"sh\"\nkind = \"shared_lib\"\nsources = [\"sh/src\"]\ninclude = \"sh/include\"\ndefines = [\"DETAIL_VAL=100\"]\nlinks = [\"wrapper\"]\n\n\
+             [[target]]\nname = \"app\"\nkind = \"bin\"\nsources = [\"app/src\"]\nlinks = [\"top\", \"sh\", \"wrapper\"]\n",
+        )
+        .unwrap();
+        let cfg = crate::config::load_resolved(&dir).unwrap();
+        let cxx = Cxx { name: "g++".into(), version: "test".into() };
+        let p = plan(&dir, &cfg, cxx, false).unwrap();
+
+        let lib_flags = |name: &str| {
+            &p.libs
+                .iter()
+                .find(|l| l.name == name)
+                .expect("planned static lib")
+                .compile_flags
+        };
+        // `core` directly links `detail`, so it sees `detail`'s include and define.
+        let core_flags = lib_flags("core");
+        assert!(core_flags.iter().any(|f| f.contains("detail/include")), "flags={core_flags:?}");
+        assert!(core_flags.iter().any(|f| f == "-DDETAIL_VAL=1"), "flags={core_flags:?}");
+
+        // `wrapper`, `top`, `sh`, and `app` must NOT see `detail`'s include or define.
+        for (label, flags) in [
+            ("wrapper", lib_flags("wrapper")),
+            ("top", lib_flags("top")),
+            ("sh", &p.shared[0].compile_flags),
+            ("app", &p.bins[0].compile_flags),
+        ] {
+            assert!(
+                !flags.iter().any(|f| f.contains("detail/include")),
+                "{label} leaked private detail/include: {flags:?}"
+            );
+            assert!(
+                !flags.iter().any(|f| f == "-DDETAIL_VAL=1"),
+                "{label} leaked private DETAIL_VAL=1: {flags:?}"
+            );
+            // Public `core` interface must still reach every consumer through `wrapper`.
+            assert!(
+                flags.iter().any(|f| f.contains("core/include")),
+                "{label} missing public core/include: {flags:?}"
+            );
+            assert!(
+                flags.iter().any(|f| f == "-DCORE_VAL=10"),
+                "{label} missing public CORE_VAL=10: {flags:?}"
+            );
+        }
+
+        if shared_supported() {
+            let cxx = crate::compiler::pick(None).unwrap();
+            let p = plan(&dir, &cfg, cxx, false).unwrap();
+            let exe = build_bins(&dir, &cfg, &p).unwrap().execs[0].1.clone();
+            assert_eq!(run_code(&exe), 0, "private static archives must still link transitively");
+        }
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn post_prepare_include_check_ignores_flattened_private_links() {
+        if !shared_supported() || !have_git() {
+            return;
+        }
+        let dir = temp_dir("post-prepare-private-links");
+        let origin = temp_dir("post-prepare-private-origin");
+        make_git_dep(&origin);
+        for sub in [
+            "detail/include",
+            "detail/src",
+            "api/include",
+            "api/src",
+            "sh/include",
+            "sh/src",
+            "app/include",
+            "app/src",
+        ] {
+            fs::create_dir_all(dir.join(sub)).unwrap();
+        }
+        // `detail` is a private dependency of `api`. Giving `detail` headers whose relative
+        // paths collide with `sh` and `app` exercises `validate_includes_after_prepare` after
+        // `plan` has already flattened `sh.links` and `app.links` for the linker.
+        fs::write(dir.join("detail/include/app_local.hpp"), "int detail_n();\n").unwrap();
+        fs::write(dir.join("detail/include/sh_local.hpp"), "// detail private\n").unwrap();
+        fs::write(dir.join("sh/include/sh_local.hpp"), "extern \"C\" int sh_n();\n").unwrap();
+        fs::write(dir.join("app/include/app_local.hpp"), "inline int app_n(){ return 3; }\n").unwrap();
+        fs::write(dir.join("api/include/api.hpp"), "int api_n();\n").unwrap();
+
+        fs::write(
+            dir.join("detail/src/detail.cpp"),
+            "#include \"app_local.hpp\"\nint detail_n(){ return 4; }\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("api/src/api.cpp"),
+            "#include \"api.hpp\"\n#include \"app_local.hpp\"\nint api_n(){ return detail_n() + 1; }\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("sh/src/sh.cpp"),
+            "#if defined(_WIN32)\n#define CZ_EXPORT __declspec(dllexport)\n#else\n#define CZ_EXPORT\n#endif\n\
+             #include \"sh_local.hpp\"\n#include \"api.hpp\"\n\
+             extern \"C\" CZ_EXPORT int sh_n(){ return api_n() + 2; }\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("app/src/main.cpp"),
+            "#include \"app_local.hpp\"\n#include \"sh_local.hpp\"\n#include \"api.hpp\"\n#include \"dep.h\"\n\
+             int main(){ return (app_n() + api_n() + sh_n() + dep_value() == 57) ? 0 : 1; }\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("cizon.toml"),
+            "[project]\nname = \"t\"\n\n\
+             [[target]]\nname = \"detail\"\nkind = \"static_lib\"\nsources = [\"detail/src\"]\ninclude = \"detail/include\"\n\n\
+             [[target]]\nname = \"api\"\nkind = \"static_lib\"\nsources = [\"api/src\"]\ninclude = \"api/include\"\nlinks = [\"detail\"]\n\n\
+             [[target]]\nname = \"sh\"\nkind = \"shared_lib\"\nsources = [\"sh/src\"]\ninclude = \"sh/include\"\nlinks = [\"api\"]\n\n\
+             [[target]]\nname = \"app\"\nkind = \"bin\"\nsources = [\"app/src\"]\ninclude = \"app/include\"\nlinks = [\"api\", \"sh\"]\n",
+        )
+        .unwrap();
+        let url = format!("file:///{}", origin.display().to_string().replace('\\', "/"));
+        crate::deps::add_in(&dir, &[url, "--tag".into(), "v1".into()]).unwrap();
+
+        let cfg = crate::config::load_resolved(&dir).unwrap();
+        let cxx = crate::compiler::pick(None).unwrap();
+        let p = plan(&dir, &cfg, cxx, false).unwrap();
+        let exe = build_bins(&dir, &cfg, &p).unwrap().execs[0].1.clone();
+        assert_eq!(run_code(&exe), 0);
+        fs::remove_dir_all(dir).ok();
+        fs::remove_dir_all(origin).ok();
+    }
+
+    #[test]
     fn build_lock_rejects_a_second_build() {
         if !have_compiler() {
             return;

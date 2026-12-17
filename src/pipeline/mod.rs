@@ -67,6 +67,10 @@ struct LibTarget {
 pub(super) struct BinTarget {
     pub(super) name: String,
     pub(super) sources: Vec<PathBuf>,
+    /// Direct library links declared on this target (used for interface propagation and
+    /// include-uniqueness checks; never expanded with transitive static archives).
+    pub(super) direct_links: Vec<LinkTarget>,
+    /// Resolved link targets in dependency-first archive order (used at link time).
     pub(super) links: Vec<LinkTarget>,
     pub(super) out_name: String,
     /// Test targets only: external library names mapped verbatim to `-l<name>` at link time.
@@ -93,7 +97,9 @@ struct SharedTarget {
     include: Option<PathBuf>,
     /// Own compile definitions; inherited by consumers through `links`.
     defines: Vec<String>,
-    /// Static libraries built into this DLL, in dependency order (all edges).
+    /// Direct static-library links declared on this shared library (never flattened).
+    direct_links: Vec<String>,
+    /// Static libraries built into this DLL, in dependency order (all transitive static edges).
     links: Vec<String>,
     /// Subset of `links` whose includes/definitions consumers inherit.
     public_links: Vec<String>,

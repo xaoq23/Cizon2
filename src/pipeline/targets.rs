@@ -115,6 +115,7 @@ pub fn plan_with_defines(
                 sources: shared_sources,
                 include: resolve_include(&target.base_dir, target.include.as_deref(), &owner)?,
                 defines: target.defines.clone(),
+                direct_links: shared_links.clone(),
                 links: shared_links,
                 public_links,
                 prefix: resolve_prefix(&target.base_dir, target.prefix.as_deref(), &owner)?,
@@ -141,6 +142,7 @@ pub fn plan_with_defines(
             bins.push(BinTarget {
                 name: name.to_string(),
                 sources,
+                direct_links: links.clone(),
                 links,
                 out_name: exe_name(name),
                 extern_links: Vec::new(),
@@ -170,6 +172,7 @@ pub fn plan_with_defines(
             tests.push(BinTarget {
                 name: name.to_string(),
                 sources,
+                direct_links: links.clone(),
                 links,
                 out_name: exe_name(name),
                 extern_links: target.extern_links.clone(),
@@ -206,6 +209,7 @@ pub fn plan_with_defines(
             out_name: exe_name(&name),
             name,
             sources,
+            direct_links: Vec::new(),
             links: Vec::new(),
             extern_links: Vec::new(),
             include: None,
@@ -355,8 +359,8 @@ fn finalize_target_graph(
     )?;
 
     for i in 0..libs.len() {
-        let includes = lib_includes(&libs[i].name, libs, &lib_index, false);
-        let defines = lib_defines(&libs[i].name, libs, &lib_index, false)?;
+        let includes = lib_includes(&libs[i], libs, &lib_index);
+        let defines = lib_defines(&libs[i], libs, &lib_index)?;
         let prefix = libs[i].prefix.clone();
         libs[i].compile_flags =
             flags_with_requirements(flags, &defines, cli_defines, &includes, &prefix);
@@ -367,13 +371,13 @@ fn finalize_target_graph(
         let prefix = shared[i].prefix.clone();
         shared[i].compile_flags =
             flags_with_requirements(flags, &defines, cli_defines, &includes, &prefix);
-        let ordered = ordered_static_roots(&shared[i].links, libs, &lib_index)?;
+        let ordered = ordered_static_roots(&shared[i].direct_links, libs, &lib_index)?;
         shared[i].links = ordered;
     }
     for bin in bins.iter_mut() {
         let includes = exec_includes(
             bin.include.as_deref(),
-            &bin.links,
+            &bin.direct_links,
             libs,
             shared,
             &lib_index,
@@ -383,13 +387,13 @@ fn finalize_target_graph(
         let prefix = bin.prefix.clone();
         bin.compile_flags =
             flags_with_requirements(flags, &defines, cli_defines, &includes, &prefix);
-        let ordered = ordered_exec_links(&bin.links, libs, &lib_index)?;
+        let ordered = ordered_exec_links(&bin.direct_links, libs, &lib_index)?;
         bin.links = ordered;
     }
     for test in tests.iter_mut() {
         let includes = exec_includes(
             test.include.as_deref(),
-            &test.links,
+            &test.direct_links,
             libs,
             shared,
             &lib_index,
@@ -400,7 +404,7 @@ fn finalize_target_graph(
         let flags =
             flags_with_requirements(test_flags, &defines, cli_defines, &includes, &prefix);
         test.compile_flags = without_ndebug(&flags);
-        let ordered = ordered_exec_links(&test.links, libs, &lib_index)?;
+        let ordered = ordered_exec_links(&test.direct_links, libs, &lib_index)?;
         test.links = ordered;
     }
     Ok(())
@@ -445,19 +449,8 @@ fn push_include(include: &Option<PathBuf>, out: &mut Vec<PathBuf>, seen: &mut Ha
     }
 }
 
-fn lib_includes(
-    start: &str,
-    libs: &[LibTarget],
-    index: &HashMap<String, usize>,
-    public_only: bool,
-) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    let mut seen = HashSet::new();
-    let mut visited = HashSet::new();
-    collect_lib_includes(start, libs, index, &mut visited, &mut out, &mut seen, public_only);
-    out
-}
-
+/// Collect a static library's own `include` and then traverse only its `public_links`
+/// transitively; private edges of dependencies stay hidden from consumers.
 fn collect_lib_includes(
     name: &str,
     libs: &[LibTarget],
@@ -465,7 +458,6 @@ fn collect_lib_includes(
     visited: &mut HashSet<String>,
     out: &mut Vec<PathBuf>,
     seen: &mut HashSet<PathBuf>,
-    public_only: bool,
 ) {
     let lower = name.to_lowercase();
     if !visited.insert(lower.clone()) {
@@ -475,14 +467,35 @@ fn collect_lib_includes(
         return;
     };
     push_include(&libs[i].include, out, seen);
-    let links = if public_only {
-        &libs[i].public_links
-    } else {
-        &libs[i].links
-    };
-    for dep in links {
-        collect_lib_includes(dep, libs, index, visited, out, seen, public_only);
+    for dep in &libs[i].public_links {
+        collect_lib_includes(dep, libs, index, visited, out, seen);
     }
+}
+
+/// Effective includes for a static/shared library: its own `include` plus the public
+/// interface closure of every direct dependency (both public and private edges).
+fn static_consumer_includes(
+    own: &Option<PathBuf>,
+    direct_links: &[String],
+    libs: &[LibTarget],
+    index: &HashMap<String, usize>,
+) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut visited = HashSet::new();
+    push_include(own, &mut out, &mut seen);
+    for dep in direct_links {
+        collect_lib_includes(dep, libs, index, &mut visited, &mut out, &mut seen);
+    }
+    out
+}
+
+fn lib_includes(
+    lib: &LibTarget,
+    libs: &[LibTarget],
+    index: &HashMap<String, usize>,
+) -> Vec<PathBuf> {
+    static_consumer_includes(&lib.include, &lib.links, libs, index)
 }
 
 fn shared_includes(
@@ -490,20 +503,12 @@ fn shared_includes(
     libs: &[LibTarget],
     index: &HashMap<String, usize>,
 ) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    let mut seen = HashSet::new();
-    let mut visited = HashSet::new();
-    push_include(&shared.include, &mut out, &mut seen);
-    // The shared library's own compilation sees all of its static dependencies.
-    for dep in &shared.links {
-        collect_lib_includes(dep, libs, index, &mut visited, &mut out, &mut seen, false);
-    }
-    out
+    static_consumer_includes(&shared.include, &shared.direct_links, libs, index)
 }
 
 fn exec_includes(
     own: Option<&Path>,
-    links: &[LinkTarget],
+    direct_links: &[LinkTarget],
     libs: &[LibTarget],
     shared: &[SharedTarget],
     lib_index: &HashMap<String, usize>,
@@ -518,10 +523,10 @@ fn exec_includes(
             out.push(path.to_path_buf());
         }
     }
-    for link in links {
+    for link in direct_links {
         match link {
             LinkTarget::Static(name) => {
-                collect_lib_includes(name, libs, lib_index, &mut visited_libs, &mut out, &mut seen, true);
+                collect_lib_includes(name, libs, lib_index, &mut visited_libs, &mut out, &mut seen);
             }
             LinkTarget::Shared(name) => {
                 let lower = name.to_lowercase();
@@ -538,7 +543,6 @@ fn exec_includes(
                             &mut visited_libs,
                             &mut out,
                             &mut seen,
-                            true,
                         );
                     }
                 }
@@ -548,24 +552,14 @@ fn exec_includes(
     out
 }
 
-fn lib_defines(
-    start: &str,
-    libs: &[LibTarget],
-    index: &HashMap<String, usize>,
-    public_only: bool,
-) -> Result<Vec<String>, String> {
-    let mut defines = Vec::new();
-    collect_lib_defines(start, libs, index, &mut HashSet::new(), &mut defines, public_only);
-    merge_defines(defines)
-}
-
+/// Collect a static library's own `defines` and then traverse only its `public_links`
+/// transitively; private edges of dependencies stay hidden from consumers.
 fn collect_lib_defines(
     name: &str,
     libs: &[LibTarget],
     index: &HashMap<String, usize>,
     visited: &mut HashSet<String>,
     out: &mut Vec<(String, String)>,
-    public_only: bool,
 ) {
     let lower = name.to_lowercase();
     if !visited.insert(lower.clone()) {
@@ -577,14 +571,38 @@ fn collect_lib_defines(
     for define in &libs[i].defines {
         out.push((libs[i].name.clone(), define.clone()));
     }
-    let links = if public_only {
-        &libs[i].public_links
-    } else {
-        &libs[i].links
-    };
-    for dep in links {
-        collect_lib_defines(dep, libs, index, visited, out, public_only);
+    for dep in &libs[i].public_links {
+        collect_lib_defines(dep, libs, index, visited, out);
     }
+}
+
+/// Effective defines for a static/shared library: its own `defines` plus the public
+/// interface closure of every direct dependency (both public and private edges).
+fn static_consumer_defines(
+    name: &str,
+    own_defines: &[String],
+    direct_links: &[String],
+    libs: &[LibTarget],
+    index: &HashMap<String, usize>,
+) -> Result<Vec<String>, String> {
+    let mut defines: Vec<(String, String)> = own_defines
+        .iter()
+        .cloned()
+        .map(|define| (name.to_string(), define))
+        .collect();
+    let mut visited = HashSet::new();
+    for dep in direct_links {
+        collect_lib_defines(dep, libs, index, &mut visited, &mut defines);
+    }
+    merge_defines(defines)
+}
+
+fn lib_defines(
+    lib: &LibTarget,
+    libs: &[LibTarget],
+    index: &HashMap<String, usize>,
+) -> Result<Vec<String>, String> {
+    static_consumer_defines(&lib.name, &lib.defines, &lib.links, libs, index)
 }
 
 fn shared_defines(
@@ -592,18 +610,7 @@ fn shared_defines(
     libs: &[LibTarget],
     index: &HashMap<String, usize>,
 ) -> Result<Vec<String>, String> {
-    let mut defines: Vec<(String, String)> = shared
-        .defines
-        .iter()
-        .cloned()
-        .map(|define| (shared.name.clone(), define))
-        .collect();
-    let mut visited = HashSet::new();
-    // Shared library's own compilation sees all of its static dependencies.
-    for dep in &shared.links {
-        collect_lib_defines(dep, libs, index, &mut visited, &mut defines, false);
-    }
-    merge_defines(defines)
+    static_consumer_defines(&shared.name, &shared.defines, &shared.direct_links, libs, index)
 }
 
 fn exec_defines(
@@ -621,10 +628,10 @@ fn exec_defines(
         .collect();
     let mut visited_libs = HashSet::new();
     let mut visited_shared = HashSet::new();
-    for link in &target.links {
+    for link in &target.direct_links {
         match link {
             LinkTarget::Static(name) => {
-                collect_lib_defines(name, libs, lib_index, &mut visited_libs, &mut defines, true);
+                collect_lib_defines(name, libs, lib_index, &mut visited_libs, &mut defines);
             }
             LinkTarget::Shared(name) => {
                 let lower = name.to_lowercase();
@@ -636,7 +643,7 @@ fn exec_defines(
                         defines.push((shared[i].name.clone(), define.clone()));
                     }
                     for dep in &shared[i].public_links {
-                        collect_lib_defines(dep, libs, lib_index, &mut visited_libs, &mut defines, true);
+                        collect_lib_defines(dep, libs, lib_index, &mut visited_libs, &mut defines);
                     }
                 }
             }
@@ -726,9 +733,9 @@ fn validate_include_uniqueness(
     shared_index: &HashMap<String, usize>,
     include_prefix: bool,
 ) -> Result<(), String> {
-    // A library's own compilation sees all of its link edges; consumers see only public
-    // edges. Check both views: libraries/shared libraries with all edges, then bins/tests
-    // with the public-only closure their compilation actually receives.
+    // Each target sees its own direct links (both public and private) and only the public
+    // transitive interface of those dependencies. Use `direct_links` on shared/bin/test so
+    // post-prepare validation matches `plan` even after link order flattens static archives.
     // Whether two headers differing only by case count as duplicates follows the
     // host filesystem: Windows lookups are case-insensitive, so Util.hpp and
     // util.hpp shadow each other there; on case-sensitive filesystems they are
@@ -742,7 +749,6 @@ fn validate_include_uniqueness(
             &lib.links,
             libs,
             lib_index,
-            false,
         ));
         if include_prefix {
             extend_prefix_include(&mut pairs, &lib.name, lib.prefix.as_ref());
@@ -754,10 +760,9 @@ fn validate_include_uniqueness(
         pairs.extend(lib_closure_includes(
             &sh.name,
             sh.include.as_ref(),
-            &sh.links,
+            &sh.direct_links,
             libs,
             lib_index,
-            false,
         ));
         if include_prefix {
             extend_prefix_include(&mut pairs, &sh.name, sh.prefix.as_ref());
@@ -845,25 +850,24 @@ fn extend_prefix_include(pairs: &mut Vec<(String, PathBuf)>, name: &str, prefix:
     }
 }
 
-/// (owning target, include directory) pairs in a static library's link closure, in
+/// (owning target, include directory) pairs in a library's link closure, in
 /// declaration order, starting with the library's own include directory. Mirrors
-/// `collect_lib_includes` but keeps the owner of each directory so a duplicate header
-/// can name both libraries.
+/// `static_consumer_includes` / `collect_lib_includes` but keeps the owner of each
+/// directory so a duplicate header can name both libraries.
 fn lib_closure_includes(
     name: &str,
     own_include: Option<&PathBuf>,
-    links: &[String],
+    direct_links: &[String],
     libs: &[LibTarget],
     index: &HashMap<String, usize>,
-    public_only: bool,
 ) -> Vec<(String, PathBuf)> {
     let mut out = Vec::new();
     if let Some(include) = own_include {
         out.push((name.to_string(), include.clone()));
     }
     let mut visited = HashSet::new();
-    for dep in links {
-        collect_closure_includes(dep, libs, index, &mut visited, &mut out, public_only);
+    for dep in direct_links {
+        collect_closure_includes(dep, libs, index, &mut visited, &mut out);
     }
     out
 }
@@ -884,10 +888,10 @@ fn exec_closure_includes(
     }
     let mut visited_libs = HashSet::new();
     let mut visited_shared = HashSet::new();
-    for link in &target.links {
+    for link in &target.direct_links {
         match link {
             LinkTarget::Static(name) => {
-                collect_closure_includes(name, libs, lib_index, &mut visited_libs, &mut out, true);
+                collect_closure_includes(name, libs, lib_index, &mut visited_libs, &mut out);
             }
             LinkTarget::Shared(name) => {
                 let lower = name.to_lowercase();
@@ -899,7 +903,7 @@ fn exec_closure_includes(
                         out.push((shared[i].name.clone(), include.clone()));
                     }
                     for dep in &shared[i].public_links {
-                        collect_closure_includes(dep, libs, lib_index, &mut visited_libs, &mut out, true);
+                        collect_closure_includes(dep, libs, lib_index, &mut visited_libs, &mut out);
                     }
                 }
             }
@@ -909,7 +913,7 @@ fn exec_closure_includes(
 }
 
 /// Recursive half of `lib_closure_includes` / `exec_closure_includes`: one static
-/// library's include directory plus its transitive dependencies, in declaration
+/// library's include directory plus its transitive public dependencies, in declaration
 /// order. Mirrors `collect_lib_includes`.
 fn collect_closure_includes(
     name: &str,
@@ -917,7 +921,6 @@ fn collect_closure_includes(
     index: &HashMap<String, usize>,
     visited: &mut HashSet<String>,
     out: &mut Vec<(String, PathBuf)>,
-    public_only: bool,
 ) {
     let lower = name.to_lowercase();
     if !visited.insert(lower.clone()) {
@@ -929,13 +932,8 @@ fn collect_closure_includes(
     if let Some(include) = &libs[i].include {
         out.push((libs[i].name.clone(), include.clone()));
     }
-    let links = if public_only {
-        &libs[i].public_links
-    } else {
-        &libs[i].links
-    };
-    for dep in links {
-        collect_closure_includes(dep, libs, index, visited, out, public_only);
+    for dep in &libs[i].public_links {
+        collect_closure_includes(dep, libs, index, visited, out);
     }
 }
 
@@ -1718,6 +1716,7 @@ mod tests {
         let mk = |name: &str, src: &str| BinTarget {
             name: name.to_string(),
             sources: vec![PathBuf::from(src)],
+            direct_links: vec![],
             links: vec![],
             out_name: format!("{name}.exe"),
             extern_links: vec![],
