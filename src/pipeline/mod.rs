@@ -5,7 +5,7 @@
 //! formatter are not migrated. Since v0.2.1 collection follows modern C++ layout:
 //! recursive src/, include/ automatically added with -I.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -604,6 +604,17 @@ fn build_execs(
     let warnings = Mutex::new(Vec::<(PathBuf, String)>::new());
     let failures = Mutex::new(Vec::<(PathBuf, String)>::new());
     if !jobs.is_empty() {
+        // Pre-create object directories sequentially before spawning compiler threads so
+        // concurrent `create_dir_all` calls never race on shared subdirectories on Windows.
+        let mut created_dirs: HashSet<PathBuf> = HashSet::new();
+        for job in &jobs {
+            if let Some(parent) = job.obj.parent() {
+                if created_dirs.insert(parent.to_path_buf()) {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|e| format!("Cannot create {}: {e}", parent.display()))?;
+                }
+            }
+        }
         let queue = Mutex::new(jobs);
         let threads = std::thread::available_parallelism()
             .map(|n| n.get())
