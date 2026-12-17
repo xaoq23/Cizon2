@@ -785,7 +785,7 @@ fn clone_pinned(
             Some(t) => {
                 git_cmd(dir, &[
                     "clone".into(), "--depth".into(), "1".into(),
-                    "--branch".into(), t.into(), url.into(), rel.clone(),
+                    "--branch".into(), t.into(), "--".into(), url.into(), rel.clone(),
                 ])?;
                 let head =
                     git_cmd(dir, &["-C".into(), rel.clone(), "rev-parse".into(), "HEAD".into()])?;
@@ -796,7 +796,7 @@ fn clone_pinned(
                 }
             }
             None => {
-                git_cmd(dir, &["clone".into(), url.into(), rel.clone()])?;
+                git_cmd(dir, &["clone".into(), "--".into(), url.into(), rel.clone()])?;
                 git_cmd(dir, &["-C".into(), rel.clone(), "checkout".into(), commit.into()])?;
                 let head =
                     git_cmd(dir, &["-C".into(), rel, "rev-parse".into(), "HEAD".into()])?;
